@@ -1,0 +1,26 @@
+NOTICE
+
+This project incorporates or builds upon the following third-party works:
+
+1. inworld/voice-isolator by Inworld AI
+   License: Apache License, Version 2.0 (Apache-2.0)
+   https://github.com/inworld/voice-isolator
+
+2. mrfakename/voice-isolator-wgsl and mrfakename/voice-isolator-webgpu
+   License: Apache License, Version 2.0 (Apache-2.0)
+   https://github.com/mrfakename/voice-isolator-wgsl
+   https://github.com/mrfakename/voice-isolator-webgpu
+
+3. mediabunny
+   License: Mozilla Public License, Version 2.0 (MPL-2.0)
+   https://github.com/Vanilagy/mediabunny
+
+4. aask1357/fastenhancer (fastenhancer_m_spec.onnx)
+   Copyright (c) 2025 AHN Sung Hwan
+   License: MIT License
+   https://github.com/aask1357/fastenhancer
+
+5. onnxruntime-web
+   Copyright (c) Microsoft Corporation
+   License: MIT License
+   https://github.com/microsoft/onnxruntime
