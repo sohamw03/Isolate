@@ -11,3 +11,5 @@ public/ort/
 
 .vercel
 .env*
+
+demos/
