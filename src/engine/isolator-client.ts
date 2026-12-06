@@ -13,6 +13,7 @@ import {
   isolateCompact,
   isolateStreaming,
 } from './dsp';
+import { isMobileDevice } from './device';
 import type { WorkerRequest, WorkerResponse } from './isolator.worker';
 import { loadModelAssets } from './model-cache';
 import { bytesNeeded, createEngine, type VoiceIsolatorEngine } from './webgpu-engine';
@@ -25,9 +26,12 @@ interface PendingJob {
   controller?: AbortController;
 }
 
-function getMemoryBudgetBytes(): number {
+function getMemoryBudgetBytes(mobile: boolean): number {
+  if (mobile) {
+    return 448 * 1024 * 1024;
+  }
   const gb = (navigator as unknown as { deviceMemory?: number }).deviceMemory || 8;
-  return (gb >= 8 ? 768 : 512) * 1024 * 1024;
+  return (gb >= 8 ? 1350 : 512) * 1024 * 1024;
 }
 
 export class IsolatorClient {
@@ -69,11 +73,12 @@ export class IsolatorClient {
     }
 
     this.disposed = false;
-    const budget = getMemoryBudgetBytes();
+    const mobile = isMobileDevice();
+    const budget = getMemoryBudgetBytes(mobile);
 
     this.initPromise = new Promise<EngineStatus>((resolve) => {
       this.initResolver = resolve;
-      this.startWorkerInit(budget);
+      this.startWorkerInit(budget, mobile);
     });
 
     try {
@@ -92,9 +97,9 @@ export class IsolatorClient {
     }
   }
 
-  private startWorkerInit(memoryBudgetBytes: number): void {
+  private startWorkerInit(memoryBudgetBytes: number, mobile: boolean): void {
     if (typeof Worker === 'undefined') {
-      void this.fallbackToMainThread(memoryBudgetBytes);
+      void this.fallbackToMainThread(memoryBudgetBytes, mobile);
       return;
     }
 
@@ -120,9 +125,9 @@ export class IsolatorClient {
         this.finishInit(errStatus);
       };
 
-      worker.postMessage({ type: 'init', memoryBudgetBytes } satisfies WorkerRequest);
+      worker.postMessage({ type: 'init', memoryBudgetBytes, mobile } satisfies WorkerRequest);
     } catch {
-      void this.fallbackToMainThread(memoryBudgetBytes);
+      void this.fallbackToMainThread(memoryBudgetBytes, mobile);
     }
   }
 
@@ -134,7 +139,7 @@ export class IsolatorClient {
         if (msg.status.phase === 'error' && msg.status.error === 'NO_WORKER_WEBGPU') {
           this.worker?.terminate();
           this.worker = null;
-          void this.fallbackToMainThread(memoryBudgetBytes);
+          void this.fallbackToMainThread(memoryBudgetBytes, isMobileDevice());
           return;
         }
         this.setStatus(msg.status);
@@ -182,7 +187,7 @@ export class IsolatorClient {
     }
   }
 
-  private async fallbackToMainThread(memoryBudgetBytes: number): Promise<void> {
+  private async fallbackToMainThread(memoryBudgetBytes: number, mobile: boolean): Promise<void> {
     this.setStatus({ phase: 'checking' });
 
     const gpu = typeof navigator !== 'undefined' ? navigator.gpu : undefined;
@@ -258,10 +263,12 @@ export class IsolatorClient {
         );
       }
 
+      const effectiveBudget = Math.min(memoryBudgetBytes, lim.maxBufferSize);
       this.setStatus({ phase: 'compiling', cached });
       const engine = await createEngine(device, manifest, weights, {
         f16: supportsF16,
-        budget: memoryBudgetBytes,
+        budget: effectiveBudget,
+        mobile,
       });
 
       if (this.disposed) {

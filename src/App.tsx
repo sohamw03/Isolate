@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { X } from 'lucide-react';
-import { FastEnhancerClient } from './engine/fastenhancer-client';
+import { DpdfNetClient } from './engine/dpdfnet-client';
 import { IsolatorClient } from './engine/isolator-client';
 import { computeBackgroundStem, decodeMediaFile } from './media/decode';
 import {
@@ -83,9 +83,10 @@ export function App() {
   const [currentTime, setCurrentTime] = useState(0);
   const [duration, setDuration] = useState(0);
   const [activeStem, setActiveStem] = useState<StemKind>('original');
+  const [mixStrength, setMixStrength] = useState(1);
 
   const qualityRef = useRef<QualityMode>(quality);
-  const fastClientRef = useRef<FastEnhancerClient | null>(null);
+  const fastClientRef = useRef<DpdfNetClient | null>(null);
   const studioClientRef = useRef<IsolatorClient | null>(null);
   const studioUnsubRef = useRef<(() => void) | null>(null);
   const playerRef = useRef<StudioPlayer | null>(null);
@@ -149,11 +150,11 @@ export function App() {
     }
   }, [theme]);
 
-  // Initialize FastEnhancerClient (default) & StudioPlayer lifecycle
+  // Initialize DpdfNetClient (default Standard) & StudioPlayer lifecycle
   useEffect(() => {
     void cleanupStaleOpfsSessions();
 
-    const fastClient = new FastEnhancerClient();
+    const fastClient = new DpdfNetClient();
     const player = new StudioPlayer();
     fastClientRef.current = fastClient;
     playerRef.current = player;
@@ -170,10 +171,6 @@ export function App() {
       setCurrentTime(state.currentTime);
       setDuration(state.duration);
       setActiveStem(state.stem);
-    });
-
-    void fastClient.init().catch(() => {
-      // Status subscription handles error state
     });
 
     return () => {
@@ -455,20 +452,37 @@ export function App() {
       } else {
         const studioClient = getOrCreateStudioClient();
         setEngineStatus(studioClient.getStatus());
-        void studioClient.init().catch(() => {
-          // Status subscription handles error state
-        });
-        if (asset) {
-          void runIsolation(asset, 'studio');
-        }
+      }
+
+      if (asset) {
+        void runIsolation(asset, nextQuality);
       }
     },
-    [asset, decoding, getOrCreateStudioClient, processing, runIsolation, studioSupported],
+    [
+      asset,
+      decoding,
+      getOrCreateStudioClient,
+      processing,
+      runIsolation,
+      studioSupported,
+    ],
   );
 
   const handleToggleTheme = () => {
     setTheme((prev) => (prev === 'dark' ? 'light' : 'dark'));
   };
+
+  const handleChangeMixStrength = useCallback(
+    (next: number) => {
+      const clamped = Math.max(0, Math.min(1, Number.isFinite(next) ? next : 1));
+      setMixStrength(clamped);
+      playerRef.current?.setMixStrength(clamped);
+      if (activeStem !== 'voice' && result) {
+        playerRef.current?.setStem('voice');
+      }
+    },
+    [activeStem, result],
+  );
 
   const handleReset = () => {
     runIdRef.current += 1;
@@ -476,6 +490,7 @@ export function App() {
     studioClientRef.current?.cancel();
     playerRef.current?.pause();
     playerRef.current?.attachVideo(null);
+    playerRef.current?.setMixStrength(1);
     cleanupMediaResources();
     setAsset(null);
     setResult(null);
@@ -489,6 +504,7 @@ export function App() {
     setCurrentTime(0);
     setDuration(0);
     setActiveStem('original');
+    setMixStrength(1);
   };
 
   const handleCancel = () => {
@@ -513,6 +529,8 @@ export function App() {
     setShowBackground(false);
     setPreparingBackground(false);
     setProcessProgress(null);
+    setMixStrength(1);
+    playerRef.current?.setMixStrength(1);
 
     try {
       const decoded = await decodeMediaFile(file, (p) => {
@@ -647,11 +665,13 @@ export function App() {
               onCancel={handleCancel}
               onReset={handleReset}
               onUpgradeToStudio={() => handleChangeQuality('studio')}
+              mixStrength={mixStrength}
+              onChangeMixStrength={handleChangeMixStrength}
             />
 
             {result && !processing && (
               <>
-                <ExportBar asset={asset} result={result} />
+                <ExportBar asset={asset} result={result} mixStrength={mixStrength} />
                 <BackgroundDrawer
                   asset={asset}
                   result={result}

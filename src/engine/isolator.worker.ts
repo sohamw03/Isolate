@@ -25,7 +25,7 @@ type OpfsFileHandle = FileSystemFileHandle & {
 };
 
 export type WorkerRequest =
-  | { type: 'init'; memoryBudgetBytes: number }
+  | { type: 'init'; memoryBudgetBytes: number; mobile?: boolean }
   | { type: 'process'; id: number; mode: 'standard' | 'compact'; samples: Float32Array }
   | { type: 'process-opfs'; id: number; sessionId: string; totalSamples: number; sampleRate: number }
   | { type: 'cancel'; id: number }
@@ -71,7 +71,7 @@ function buildRequiredLimits(adapter: GPUAdapter): Record<string, number> {
   };
 }
 
-async function handleInit(memoryBudgetBytes: number): Promise<void> {
+async function handleInit(memoryBudgetBytes: number, mobile = false): Promise<void> {
   if (engine) {
     postStatus({
       phase: 'ready',
@@ -145,10 +145,12 @@ async function handleInit(memoryBudgetBytes: number): Promise<void> {
       );
     }
 
+    const effectiveBudget = Math.min(memoryBudgetBytes, adapter.limits.maxBufferSize);
     postStatus({ phase: 'compiling', cached });
     const created = await createEngine(gpuDevice, manifest, weights, {
       f16: supportsF16,
-      budget: memoryBudgetBytes,
+      budget: effectiveBudget,
+      mobile,
     });
 
     if (disposed) {
@@ -501,7 +503,7 @@ workerScope.onmessage = (event: MessageEvent<WorkerRequest>) => {
   const msg = event.data;
   switch (msg.type) {
     case 'init':
-      void handleInit(msg.memoryBudgetBytes);
+      void handleInit(msg.memoryBudgetBytes, msg.mobile);
       break;
     case 'process':
       void handleProcess(msg.id, msg.mode, msg.samples);

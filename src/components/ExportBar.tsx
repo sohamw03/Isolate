@@ -1,8 +1,8 @@
 import { useState } from 'react';
 import { Download } from 'lucide-react';
 import type { IsolationResult, MediaAsset } from '../types';
-import { getOpfsFile } from '../media/opfs-store';
-import { encodeWav16, triggerDownload } from '../media/wav';
+import { getOpfsFile, writeMixedOpfsWav } from '../media/opfs-store';
+import { encodeWav16, mixVoiceWithOriginal, triggerDownload } from '../media/wav';
 import {
   canRemuxVideo,
   remuxVideoFromOpfs,
@@ -12,9 +12,10 @@ import {
 interface ExportBarProps {
   asset: MediaAsset;
   result: IsolationResult;
+  mixStrength?: number;
 }
 
-export function ExportBar({ asset, result }: ExportBarProps) {
+export function ExportBar({ asset, result, mixStrength = 1 }: ExportBarProps) {
   const [remuxProgress, setRemuxProgress] = useState<number | null>(null);
   const [remuxError, setRemuxError] = useState<string | null>(null);
 
@@ -25,10 +26,21 @@ export function ExportBar({ asset, result }: ExportBarProps) {
     setRemuxError(null);
     try {
       if (result.mode === 'streaming' && result.opfsSessionId) {
-        const file = await getOpfsFile(result.opfsSessionId, 'voice.wav');
+        const file =
+          mixStrength >= 0.999
+            ? await getOpfsFile(result.opfsSessionId, 'voice.wav')
+            : await writeMixedOpfsWav(
+                result.opfsSessionId,
+                result.totalSamples,
+                asset.sampleRate,
+                mixStrength,
+              );
         triggerDownload(file, `${asset.baseName}_voice.wav`);
       } else if (result.voice) {
-        const blob = encodeWav16(result.voice, asset.sampleRate);
+        const samples = asset.samples
+          ? mixVoiceWithOriginal(result.voice, asset.samples, mixStrength)
+          : result.voice;
+        const blob = encodeWav16(samples, asset.sampleRate);
         triggerDownload(blob, `${asset.baseName}_voice.wav`);
       }
     } catch (err) {
@@ -53,10 +65,13 @@ export function ExportBar({ asset, result }: ExportBarProps) {
               result.totalSamples,
               asset.sampleRate,
               (fraction) => setRemuxProgress(fraction),
+              mixStrength,
             )
           : await remuxVideoWithAudio(
               asset.file,
-              result.voice!,
+              asset.samples
+                ? mixVoiceWithOriginal(result.voice!, asset.samples, mixStrength)
+                : result.voice!,
               asset.sampleRate,
               (fraction) => setRemuxProgress(fraction),
             );

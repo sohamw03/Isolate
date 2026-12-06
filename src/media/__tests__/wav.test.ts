@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { encodeWav16, encodeWavFloat32 } from '../wav';
+import { encodeWav16, encodeWavFloat32, mixVoiceWithOriginal } from '../wav';
 import { computeBackgroundStem, selectProcessingMode } from '../decode';
 import {
   mergeOpfsPartFiles,
@@ -90,6 +90,19 @@ describe('WAV encoding', () => {
       background[i] = input[i] - voice[i];
       expect(voice[i] + background[i]).toBeCloseTo(input[i], 6);
     }
+  });
+
+  it('mixVoiceWithOriginal blends voice and original by strength', () => {
+    const voice = new Float32Array([0.4, -0.2, 0.8]);
+    const original = new Float32Array([0.8, 0.2, 0.0]);
+
+    expect(mixVoiceWithOriginal(voice, original, 1)).toBe(voice);
+    expect(mixVoiceWithOriginal(voice, original, 0)).toBe(original);
+
+    const mixed = mixVoiceWithOriginal(voice, original, 0.75);
+    expect(mixed[0]).toBeCloseTo(0.75 * 0.4 + 0.25 * 0.8, 6);
+    expect(mixed[1]).toBeCloseTo(0.75 * -0.2 + 0.25 * 0.2, 6);
+    expect(mixed[2]).toBeCloseTo(0.75 * 0.8 + 0.25 * 0.0, 6);
   });
 });
 

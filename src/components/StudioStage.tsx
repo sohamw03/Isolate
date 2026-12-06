@@ -30,6 +30,8 @@ interface StudioStageProps {
   onCancel: () => void;
   onReset: () => void;
   onUpgradeToStudio?: () => void;
+  mixStrength?: number;
+  onChangeMixStrength?: (value: number) => void;
 }
 
 function formatDurationShort(seconds: number): string {
@@ -61,8 +63,14 @@ function getProcessingSummary(
 ): { text: string; fraction: number } {
   if (engineStatus.phase === 'downloading') {
     const frac = engineStatus.progress ?? 0;
+    const loadedMb = (engineStatus.loadedBytes ?? 0) / 1048576;
+    const totalMb = (engineStatus.totalBytes ?? 0) / 1048576;
+    const text =
+      totalMb > 0
+        ? `Downloading model… ${loadedMb.toFixed(1)} / ${totalMb.toFixed(1)} MB (${Math.round(frac * 100)}%)`
+        : `Downloading model… ${Math.round(frac * 100)}%`;
     return {
-      text: `Loading voice cleaner… ${Math.round(frac * 100)}%`,
+      text,
       fraction: frac,
     };
   }
@@ -101,6 +109,8 @@ export function StudioStage({
   onCancel,
   onReset,
   onUpgradeToStudio,
+  mixStrength = 1,
+  onChangeMixStrength,
 }: StudioStageProps) {
   const isWaitingEngine =
     !result &&
@@ -252,6 +262,28 @@ export function StudioStage({
             onSeek={onSeek}
             tone={activeStem === 'background' ? 'muted' : 'accent'}
           />
+
+          {result && onChangeMixStrength && (
+            <div className="mix-control-row">
+              <label htmlFor="noise-reduction-slider" className="mix-control-label">
+                Noise reduction
+              </label>
+              <input
+                id="noise-reduction-slider"
+                type="range"
+                min={0}
+                max={100}
+                step={1}
+                value={Math.round(mixStrength * 100)}
+                onChange={(e) => onChangeMixStrength(Number(e.target.value) / 100)}
+                className="mix-slider"
+                aria-label="Noise reduction"
+              />
+              <span className="mix-control-value mono">
+                {Math.round(mixStrength * 100)}%
+              </span>
+            </div>
+          )}
 
           {result && (
             <div className="telemetry-row">

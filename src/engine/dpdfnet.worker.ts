@@ -5,23 +5,24 @@ import type { EngineStatus, ProcessProgress, ProcessingMode, QualityMode } from 
 import { getOpfsSessionDir, readOpfsPcmSlice, writeOpfsWavFromPcm } from '../media/opfs-store';
 import { StreamingPeaksAccumulator, computePeaks, computeResidualPeaks } from './dsp';
 import {
-  FE_BINS,
-  FE_HOP,
-  FeStreamingAnalyzer,
-  FeStreamingSynthesizer,
-  feFrameCount,
-} from './fastenhancer-dsp';
+  DPDF_BINS,
+  DPDF_HOP,
+  DPDF_LOOKAHEAD_SAMPLES,
+  DpdfStreamingAnalyzer,
+  DpdfStreamingSynthesizer,
+  dpdfFrameCount,
+  parseDpdfInitStateFromOnnx,
+} from './dpdfnet-dsp';
 
 ort.env.wasm.wasmPaths = '/ort/';
 ort.env.wasm.numThreads = 1;
 ort.env.wasm.simd = true;
 
-const MODEL_URL = '/models/fastenhancer_m_spec.onnx';
-const CACHE_SIZE = 72 * 72; // 5184
-const CACHE_COUNT = 4;
+const MODEL_URL =
+  'https://huggingface.co/Ceva-IP/DPDFNet/resolve/dd6818d00f50c836fed43a6243ebe49116de5964/onnx/dpdfnet8_48khz_hr.onnx';
 const OPFS_CHUNK_SAMPLES = 192000; // ~4s at 48 kHz
 const PROGRESS_INTERVAL_MS = 150;
-const YIELD_INTERVAL_MS = 500;
+const YIELD_INTERVAL_MS = 200;
 
 interface SyncAccessHandle {
   read(buffer: ArrayBufferView | ArrayBuffer, options?: { at?: number }): number;
@@ -34,7 +35,7 @@ type OpfsFileHandle = FileSystemFileHandle & {
   createSyncAccessHandle?: () => Promise<SyncAccessHandle>;
 };
 
-export type FastWorkerRequest =
+export type DpdfWorkerRequest =
   | { type: 'init'; modelBytes?: Uint8Array }
   | { type: 'process'; id: number; mode: 'standard' | 'compact'; samples: Float32Array }
   | { type: 'process-opfs'; id: number; sessionId: string; totalSamples: number; sampleRate: number }
@@ -58,7 +59,7 @@ export type FastWorkerRequest =
   | { type: 'cancel'; id: number }
   | { type: 'dispose' };
 
-export type FastWorkerResponse =
+export type DpdfWorkerResponse =
   | { type: 'status'; status: EngineStatus }
   | { type: 'progress'; id: number; progress: ProcessProgress }
   | {
@@ -92,6 +93,7 @@ export type FastWorkerResponse =
 const workerScope = self as unknown as DedicatedWorkerGlobalScope;
 
 let session: ort.InferenceSession | null = null;
+let initStateTemplate: Float32Array | null = null;
 let disposed = false;
 const activeControllers = new Map<number, AbortController>();
 
@@ -115,7 +117,7 @@ function yieldImmediate(): Promise<void> {
 }
 
 function postStatus(status: EngineStatus): void {
-  workerScope.postMessage({ type: 'status', status } satisfies FastWorkerResponse);
+  workerScope.postMessage({ type: 'status', status } satisfies DpdfWorkerResponse);
 }
 
 function postProgress(id: number, windowIndex: number, totalWindows: number): void {
@@ -127,7 +129,7 @@ function postProgress(id: number, windowIndex: number, totalWindows: number): vo
       totalWindows,
       fraction: totalWindows > 0 ? Math.min(1, windowIndex / totalWindows) : 1,
     },
-  } satisfies FastWorkerResponse);
+  } satisfies DpdfWorkerResponse);
 }
 
 function safeCloseSyncHandle(handle: SyncAccessHandle | null): SyncAccessHandle | null {
@@ -149,36 +151,28 @@ function clampToUnit(v: number): number {
 interface ModelRunState {
   specInBuf: Float32Array;
   specOutBuf: Float32Array;
+  stateBuf: Float32Array;
   specInTensor: ort.Tensor;
-  cacheBufs: Float32Array[];
-  cacheTensors: ort.Tensor[];
+  stateInTensor: ort.Tensor;
   feeds: Record<string, ort.Tensor>;
 }
 
-function createModelRunState(): ModelRunState {
-  const specInBuf = new Float32Array(FE_BINS * 2);
-  const specOutBuf = new Float32Array(FE_BINS * 2);
-  const specInTensor = new ort.Tensor('float32', specInBuf, [1, FE_BINS, 1, 2]);
-  const cacheBufs: Float32Array[] = [];
-  const cacheTensors: ort.Tensor[] = [];
-  const feeds: Record<string, ort.Tensor> = { spec_in: specInTensor };
-
-  for (let i = 0; i < CACHE_COUNT; i++) {
-    const buf = new Float32Array(CACHE_SIZE);
-    const tensor = new ort.Tensor('float32', buf, [1, 72, 72]);
-    cacheBufs.push(buf);
-    cacheTensors.push(tensor);
-    feeds[`cache_in_${i}`] = tensor;
-  }
-
-  return { specInBuf, specOutBuf, specInTensor, cacheBufs, cacheTensors, feeds };
+function createModelRunState(template: Float32Array): ModelRunState {
+  const specInBuf = new Float32Array(DPDF_BINS * 2);
+  const specOutBuf = new Float32Array(DPDF_BINS * 2);
+  const stateBuf = new Float32Array(template);
+  const specInTensor = new ort.Tensor('float32', specInBuf, [1, 1, DPDF_BINS, 2]);
+  const stateInTensor = new ort.Tensor('float32', stateBuf, [stateBuf.length]);
+  const feeds: Record<string, ort.Tensor> = {
+    spec: specInTensor,
+    state_in: stateInTensor,
+  };
+  return { specInBuf, specOutBuf, stateBuf, specInTensor, stateInTensor, feeds };
 }
 
 function disposeRunState(state: ModelRunState): void {
   state.specInTensor.dispose();
-  for (const t of state.cacheTensors) {
-    t.dispose();
-  }
+  state.stateInTensor.dispose();
 }
 
 async function runSingleFrame(
@@ -186,37 +180,28 @@ async function runSingleFrame(
   state: ModelRunState,
 ): Promise<void> {
   const outputs = await activeSession.run(state.feeds);
-  const specOut = outputs['spec_out'];
-  const cacheOut0 = outputs['cache_out_0'];
-  const cacheOut1 = outputs['cache_out_1'];
-  const cacheOut2 = outputs['cache_out_2'];
-  const cacheOut3 = outputs['cache_out_3'];
+  const specOut = outputs['spec_e'];
+  const stateOut = outputs['state_out'];
   try {
     if (!specOut) {
-      throw new Error('Model output missing spec_out.');
+      throw new Error('DPDFNet output missing spec_e.');
     }
     state.specOutBuf.set(specOut.data as Float32Array);
 
-    if (!cacheOut0 || !cacheOut1 || !cacheOut2 || !cacheOut3) {
-      throw new Error('Model output missing cache_out.');
+    if (!stateOut) {
+      throw new Error('DPDFNet output missing state_out.');
     }
-    state.cacheBufs[0].set(cacheOut0.data as Float32Array);
-    state.cacheBufs[1].set(cacheOut1.data as Float32Array);
-    state.cacheBufs[2].set(cacheOut2.data as Float32Array);
-    state.cacheBufs[3].set(cacheOut3.data as Float32Array);
+    state.stateBuf.set(stateOut.data as Float32Array);
   } finally {
     specOut?.dispose();
-    cacheOut0?.dispose();
-    cacheOut1?.dispose();
-    cacheOut2?.dispose();
-    cacheOut3?.dispose();
+    stateOut?.dispose();
   }
 }
 
 async function fetchModelBytes(): Promise<Uint8Array> {
   const response = await fetch(MODEL_URL, { cache: 'no-store' });
   if (!response.ok) {
-    throw new Error(`Failed to fetch FastEnhancer model (${response.status} ${response.statusText}).`);
+    throw new Error(`Failed to fetch DPDFNet-8 model (${response.status} ${response.statusText}).`);
   }
 
   const totalBytes = Number(response.headers.get('content-length') || 0);
@@ -262,7 +247,7 @@ async function fetchModelBytes(): Promise<Uint8Array> {
 }
 
 async function handleInit(providedModelBytes?: Uint8Array): Promise<void> {
-  if (session) {
+  if (session && initStateTemplate) {
     postStatus({
       phase: 'ready',
       backend: 'wasm-simd',
@@ -284,6 +269,7 @@ async function handleInit(providedModelBytes?: Uint8Array): Promise<void> {
     }
 
     postStatus({ phase: 'compiling', cached: false });
+    const parsedInitState = parseDpdfInitStateFromOnnx(modelBytes);
     const created = await ort.InferenceSession.create(modelBytes, {
       executionProviders: ['wasm'],
       graphOptimizationLevel: 'all',
@@ -294,6 +280,7 @@ async function handleInit(providedModelBytes?: Uint8Array): Promise<void> {
       return;
     }
 
+    initStateTemplate = parsedInitState;
     session = created;
     postStatus({
       phase: 'ready',
@@ -313,12 +300,12 @@ async function handleProcess(
   mode: 'standard' | 'compact',
   samples: Float32Array,
 ): Promise<void> {
-  if (!session) {
+  if (!session || !initStateTemplate) {
     workerScope.postMessage({
       type: 'error',
       id,
-      error: 'FastEnhancer engine is not initialized.',
-    } satisfies FastWorkerResponse);
+      error: 'DPDFNet-8 engine is not initialized.',
+    } satisfies DpdfWorkerResponse);
     return;
   }
 
@@ -327,15 +314,15 @@ async function handleProcess(
   activeControllers.set(id, controller);
 
   const startedAt = performance.now();
-  const totalFrames = feFrameCount(samples.length);
-  const state = createModelRunState();
-  const frameOutScratch = new Float32Array(FE_HOP);
+  const totalFrames = dpdfFrameCount(samples.length, DPDF_LOOKAHEAD_SAMPLES);
+  const state = createModelRunState(initStateTemplate);
+  const frameOutScratch = new Float32Array(DPDF_HOP);
 
   try {
     postProgress(id, 0, totalFrames);
 
-    const analyzer = new FeStreamingAnalyzer(samples.length);
-    const synth = new FeStreamingSynthesizer(samples.length);
+    const analyzer = new DpdfStreamingAnalyzer(samples.length, DPDF_LOOKAHEAD_SAMPLES);
+    const synth = new DpdfStreamingSynthesizer(samples.length, DPDF_LOOKAHEAD_SAMPLES);
     const voice = new Float32Array(samples.length);
     let written = 0;
     let frameIndex = 0;
@@ -400,7 +387,7 @@ async function handleProcess(
           backgroundPeaks,
           elapsedSeconds,
           windowsProcessed: totalFrames,
-        } satisfies FastWorkerResponse,
+        } satisfies DpdfWorkerResponse,
         [voice.buffer, voicePeaks.buffer, backgroundPeaks.buffer],
       );
       return;
@@ -427,7 +414,7 @@ async function handleProcess(
         backgroundPeaks,
         elapsedSeconds,
         windowsProcessed: totalFrames,
-      } satisfies FastWorkerResponse,
+      } satisfies DpdfWorkerResponse,
       [voice.buffer, background.buffer, voicePeaks.buffer, backgroundPeaks.buffer],
     );
   } catch (err) {
@@ -437,7 +424,7 @@ async function handleProcess(
       id,
       error: aborted ? 'Cancelled' : err instanceof Error ? err.message : String(err),
       aborted,
-    } satisfies FastWorkerResponse);
+    } satisfies DpdfWorkerResponse);
   } finally {
     disposeRunState(state);
     activeControllers.delete(id);
@@ -450,12 +437,12 @@ async function handleProcessSegment(
   discardPrefix: number,
   keepLength: number,
 ): Promise<void> {
-  if (!session) {
+  if (!session || !initStateTemplate) {
     workerScope.postMessage({
       type: 'error',
       id,
-      error: 'FastEnhancer engine is not initialized.',
-    } satisfies FastWorkerResponse);
+      error: 'DPDFNet-8 engine is not initialized.',
+    } satisfies DpdfWorkerResponse);
     return;
   }
 
@@ -463,15 +450,15 @@ async function handleProcessSegment(
   const controller = new AbortController();
   activeControllers.set(id, controller);
 
-  const totalFrames = feFrameCount(samples.length);
-  const state = createModelRunState();
-  const frameOutScratch = new Float32Array(FE_HOP);
+  const totalFrames = dpdfFrameCount(samples.length, DPDF_LOOKAHEAD_SAMPLES);
+  const state = createModelRunState(initStateTemplate);
+  const frameOutScratch = new Float32Array(DPDF_HOP);
 
   try {
     postProgress(id, 0, totalFrames);
 
-    const analyzer = new FeStreamingAnalyzer(samples.length);
-    const synth = new FeStreamingSynthesizer(samples.length);
+    const analyzer = new DpdfStreamingAnalyzer(samples.length, DPDF_LOOKAHEAD_SAMPLES);
+    const synth = new DpdfStreamingSynthesizer(samples.length, DPDF_LOOKAHEAD_SAMPLES);
     const voice = new Float32Array(keepLength);
     const keepEnd = discardPrefix + keepLength;
     let emittedOffset = 0;
@@ -533,7 +520,7 @@ async function handleProcessSegment(
         id,
         voice,
         framesProcessed: totalFrames,
-      } satisfies FastWorkerResponse,
+      } satisfies DpdfWorkerResponse,
       [voice.buffer],
     );
   } catch (err) {
@@ -543,7 +530,7 @@ async function handleProcessSegment(
       id,
       error: aborted ? 'Cancelled' : err instanceof Error ? err.message : String(err),
       aborted,
-    } satisfies FastWorkerResponse);
+    } satisfies DpdfWorkerResponse);
   } finally {
     disposeRunState(state);
     activeControllers.delete(id);
@@ -559,12 +546,12 @@ async function handleProcessSegmentOpfs(
   discardPrefix: number,
   keepLength: number,
 ): Promise<void> {
-  if (!session) {
+  if (!session || !initStateTemplate) {
     workerScope.postMessage({
       type: 'error',
       id,
-      error: 'FastEnhancer engine is not initialized.',
-    } satisfies FastWorkerResponse);
+      error: 'DPDFNet-8 engine is not initialized.',
+    } satisfies DpdfWorkerResponse);
     return;
   }
 
@@ -573,9 +560,9 @@ async function handleProcessSegmentOpfs(
   activeControllers.set(id, controller);
 
   const segmentLength = Math.max(0, readEnd - readStart);
-  const totalFrames = feFrameCount(segmentLength);
-  const state = createModelRunState();
-  const frameOutScratch = new Float32Array(FE_HOP);
+  const totalFrames = dpdfFrameCount(segmentLength, DPDF_LOOKAHEAD_SAMPLES);
+  const state = createModelRunState(initStateTemplate);
+  const frameOutScratch = new Float32Array(DPDF_HOP);
 
   try {
     const dir = await getOpfsSessionDir(sessionId);
@@ -610,8 +597,8 @@ async function handleProcessSegmentOpfs(
         bgWritable = await bgHandle.createWritable();
       }
 
-      const analyzer = new FeStreamingAnalyzer(segmentLength);
-      const synth = new FeStreamingSynthesizer(segmentLength);
+      const analyzer = new DpdfStreamingAnalyzer(segmentLength, DPDF_LOOKAHEAD_SAMPLES);
+      const synth = new DpdfStreamingSynthesizer(segmentLength, DPDF_LOOKAHEAD_SAMPLES);
       const pendingVoice = new Float32Array(OPFS_CHUNK_SAMPLES + 1024);
       const bgScratch = new Float32Array(OPFS_CHUNK_SAMPLES + 1024);
       const keepEnd = discardPrefix + keepLength;
@@ -750,7 +737,7 @@ async function handleProcessSegmentOpfs(
       id,
       partIndex,
       framesProcessed: totalFrames,
-    } satisfies FastWorkerResponse);
+    } satisfies DpdfWorkerResponse);
   } catch (err) {
     const aborted = err instanceof DOMException && err.name === 'AbortError';
     workerScope.postMessage({
@@ -758,7 +745,7 @@ async function handleProcessSegmentOpfs(
       id,
       error: aborted ? 'Cancelled' : err instanceof Error ? err.message : String(err),
       aborted,
-    } satisfies FastWorkerResponse);
+    } satisfies DpdfWorkerResponse);
   } finally {
     disposeRunState(state);
     activeControllers.delete(id);
@@ -771,12 +758,12 @@ async function handleProcessOpfs(
   totalSamples: number,
   sampleRate: number,
 ): Promise<void> {
-  if (!session) {
+  if (!session || !initStateTemplate) {
     workerScope.postMessage({
       type: 'error',
       id,
-      error: 'FastEnhancer engine is not initialized.',
-    } satisfies FastWorkerResponse);
+      error: 'DPDFNet-8 engine is not initialized.',
+    } satisfies DpdfWorkerResponse);
     return;
   }
 
@@ -785,9 +772,9 @@ async function handleProcessOpfs(
   activeControllers.set(id, controller);
 
   const startedAt = performance.now();
-  const totalFrames = feFrameCount(totalSamples);
-  const state = createModelRunState();
-  const frameOutScratch = new Float32Array(FE_HOP);
+  const totalFrames = dpdfFrameCount(totalSamples, DPDF_LOOKAHEAD_SAMPLES);
+  const state = createModelRunState(initStateTemplate);
+  const frameOutScratch = new Float32Array(DPDF_HOP);
 
   try {
     const dir = await getOpfsSessionDir(sessionId);
@@ -800,7 +787,9 @@ async function handleProcessOpfs(
     let bgSync: SyncAccessHandle | null = null;
     let voiceWritable: FileSystemWritableFileStream | null = null;
     let bgWritable: FileSystemWritableFileStream | null = null;
+    let inputFile: File | null = null;
 
+    let voicePeak = 0;
     const voicePeaksAcc = new StreamingPeaksAccumulator(totalSamples, 240);
     const bgPeaksAcc = new StreamingPeaksAccumulator(totalSamples, 240);
 
@@ -821,36 +810,47 @@ async function handleProcessOpfs(
         }
       }
 
-      const useSync = Boolean(inputSync && voiceSync && bgSync);
-      if (!useSync) {
+      if (!voiceSync || !bgSync) {
+        inputFile = await inputHandle.getFile();
         voiceWritable = await voiceHandle.createWritable();
         bgWritable = await bgHandle.createWritable();
       }
 
-      const analyzer = new FeStreamingAnalyzer(totalSamples);
-      const synth = new FeStreamingSynthesizer(totalSamples);
+      const analyzer = new DpdfStreamingAnalyzer(totalSamples, DPDF_LOOKAHEAD_SAMPLES);
+      const synth = new DpdfStreamingSynthesizer(totalSamples, DPDF_LOOKAHEAD_SAMPLES);
       const pendingVoice = new Float32Array(OPFS_CHUNK_SAMPLES + 1024);
+      const bgScratch = new Float32Array(OPFS_CHUNK_SAMPLES + 1024);
       let pendingCount = 0;
       let writtenOffset = 0;
       let frameIndex = 0;
-      let lastProgressAt = performance.now();
-      let lastYieldAt = lastProgressAt;
+      let lastProgressAt = startedAt;
+      let lastYieldAt = startedAt;
 
-      const flushPendingVoice = async (countToFlush: number) => {
-        if (countToFlush <= 0) return;
-        const voiceSlice = pendingVoice.slice(0, countToFlush);
-        let inputSlice: Float32Array;
+      const readInputRange = async (offset: number, length: number): Promise<Float32Array> => {
         if (inputSync) {
-          inputSlice = new Float32Array(countToFlush);
-          inputSync.read(inputSlice, { at: writtenOffset * 4 });
-        } else {
-          inputSlice = await readOpfsPcmSlice(sessionId, 'input.f32', writtenOffset, countToFlush);
+          const out = new Float32Array(length);
+          const bytesRead = inputSync.read(out, { at: offset * 4 });
+          return bytesRead === length * 4 ? out : out.subarray(0, Math.floor(bytesRead / 4));
+        }
+        const slice = inputFile!.slice(offset * 4, (offset + length) * 4);
+        return new Float32Array(await slice.arrayBuffer());
+      };
+
+      const flushPending = async (countToFlush: number) => {
+        if (countToFlush <= 0) return;
+        const voiceSlice = pendingVoice.subarray(0, countToFlush);
+        const inputSlice = await readInputRange(writtenOffset, countToFlush);
+        const bgSlice = bgScratch.subarray(0, countToFlush);
+
+        for (let i = 0; i < countToFlush; i++) {
+          const v = voiceSlice[i];
+          const absV = v < 0 ? -v : v;
+          if (absV > voicePeak) voicePeak = absV;
+          bgSlice[i] = inputSlice[i] - v;
         }
 
-        const bgSlice = new Float32Array(countToFlush);
-        for (let i = 0; i < countToFlush; i++) {
-          bgSlice[i] = inputSlice[i] - voiceSlice[i];
-        }
+        voicePeaksAcc.push(writtenOffset, voiceSlice);
+        bgPeaksAcc.push(writtenOffset, bgSlice);
 
         if (voiceSync && bgSync) {
           voiceSync.write(voiceSlice, { at: writtenOffset * 4 });
@@ -859,23 +859,30 @@ async function handleProcessOpfs(
           await voiceWritable.write({
             type: 'write',
             position: writtenOffset * 4,
-            data: voiceSlice as BufferSource,
+            data: new Float32Array(voiceSlice) as BufferSource,
           });
           await bgWritable.write({
             type: 'write',
             position: writtenOffset * 4,
-            data: bgSlice as BufferSource,
+            data: new Float32Array(bgSlice) as BufferSource,
           });
         }
 
-        voicePeaksAcc.push(writtenOffset, voiceSlice);
-        bgPeaksAcc.push(writtenOffset, bgSlice);
         writtenOffset += countToFlush;
-
         if (pendingCount > countToFlush) {
           pendingVoice.copyWithin(0, countToFlush, pendingCount);
         }
         pendingCount -= countToFlush;
+      };
+
+      const appendVoice = async (buf: Float32Array, count: number) => {
+        if (count <= 0) return;
+        for (let i = 0; i < count; i++) {
+          pendingVoice[pendingCount++] = clampToUnit(buf[i]);
+        }
+        if (pendingCount >= OPFS_CHUNK_SAMPLES) {
+          await flushPending(pendingCount);
+        }
       };
 
       postProgress(id, 0, totalFrames);
@@ -889,15 +896,7 @@ async function handleProcessOpfs(
           await runSingleFrame(activeSession, state);
 
           const count = synth.pushFrameInto(state.specOutBuf, frameOutScratch);
-          if (count > 0) {
-            for (let i = 0; i < count; i++) {
-              pendingVoice[pendingCount + i] = clampToUnit(frameOutScratch[i]);
-            }
-            pendingCount += count;
-            if (pendingCount >= OPFS_CHUNK_SAMPLES) {
-              await flushPendingVoice(pendingCount);
-            }
-          }
+          await appendVoice(frameOutScratch, count);
 
           frameIndex++;
           const now = performance.now();
@@ -915,34 +914,20 @@ async function handleProcessOpfs(
       if (totalSamples === 0) {
         await processAvailableFrames();
       } else {
-        for (let readOffset = 0; readOffset < totalSamples; readOffset += OPFS_CHUNK_SAMPLES) {
+        for (let offset = 0; offset < totalSamples; offset += OPFS_CHUNK_SAMPLES) {
           if (controller.signal.aborted) {
             throw new DOMException('Cancelled', 'AbortError');
           }
-          const readLen = Math.min(OPFS_CHUNK_SAMPLES, totalSamples - readOffset);
-          let chunk: Float32Array;
-          if (inputSync) {
-            chunk = new Float32Array(readLen);
-            inputSync.read(chunk, { at: readOffset * 4 });
-          } else {
-            chunk = await readOpfsPcmSlice(sessionId, 'input.f32', readOffset, readLen);
-          }
-
+          const readLen = Math.min(OPFS_CHUNK_SAMPLES, totalSamples - offset);
+          const chunk = await readInputRange(offset, readLen);
           analyzer.pushChunk(chunk);
           await processAvailableFrames();
         }
       }
 
       const tail = synth.flush();
-      if (tail.length > 0) {
-        for (let i = 0; i < tail.length; i++) {
-          pendingVoice[pendingCount + i] = clampToUnit(tail[i]);
-        }
-        pendingCount += tail.length;
-      }
-      await flushPendingVoice(pendingCount);
-
-      postProgress(id, totalFrames, totalFrames);
+      await appendVoice(tail, tail.length);
+      await flushPending(pendingCount);
 
       if (voiceSync && bgSync) {
         voiceSync.flush();
@@ -969,11 +954,18 @@ async function handleProcessOpfs(
       bgSync = safeCloseSyncHandle(bgSync);
     }
 
-    await writeOpfsWavFromPcm(sessionId, 'voice.f32', 'voice.wav', totalSamples, sampleRate);
+    await writeOpfsWavFromPcm(
+      sessionId,
+      'voice.f32',
+      'voice.wav',
+      totalSamples,
+      sampleRate,
+      voicePeak,
+    );
 
     const voicePeaks = voicePeaksAcc.finalize();
     const backgroundPeaks = bgPeaksAcc.finalize();
-    const elapsedSeconds = (performance.now() - startedAt) / 1000;
+    postProgress(id, totalFrames, totalFrames);
 
     workerScope.postMessage(
       {
@@ -987,9 +979,9 @@ async function handleProcessOpfs(
         voicePeaks,
         backgroundPeaks,
         opfsSessionId: sessionId,
-        elapsedSeconds,
+        elapsedSeconds: (performance.now() - startedAt) / 1000,
         windowsProcessed: totalFrames,
-      } satisfies FastWorkerResponse,
+      } satisfies DpdfWorkerResponse,
       [voicePeaks.buffer, backgroundPeaks.buffer],
     );
   } catch (err) {
@@ -999,27 +991,14 @@ async function handleProcessOpfs(
       id,
       error: aborted ? 'Cancelled' : err instanceof Error ? err.message : String(err),
       aborted,
-    } satisfies FastWorkerResponse);
+    } satisfies DpdfWorkerResponse);
   } finally {
     disposeRunState(state);
     activeControllers.delete(id);
   }
 }
 
-function handleDispose(): void {
-  disposed = true;
-  for (const controller of activeControllers.values()) {
-    controller.abort();
-  }
-  activeControllers.clear();
-  if (session) {
-    const toRelease = session;
-    session = null;
-    void toRelease.release().catch(() => {});
-  }
-}
-
-workerScope.onmessage = (event: MessageEvent<FastWorkerRequest>) => {
+workerScope.onmessage = (event: MessageEvent<DpdfWorkerRequest>) => {
   const msg = event.data;
   switch (msg.type) {
     case 'init':
@@ -1027,9 +1006,6 @@ workerScope.onmessage = (event: MessageEvent<FastWorkerRequest>) => {
       break;
     case 'process':
       void handleProcess(msg.id, msg.mode, msg.samples);
-      break;
-    case 'process-opfs':
-      void handleProcessOpfs(msg.id, msg.sessionId, msg.totalSamples, msg.sampleRate);
       break;
     case 'process-segment':
       void handleProcessSegment(msg.id, msg.samples, msg.discardPrefix, msg.keepLength);
@@ -1045,11 +1021,23 @@ workerScope.onmessage = (event: MessageEvent<FastWorkerRequest>) => {
         msg.keepLength,
       );
       break;
+    case 'process-opfs':
+      void handleProcessOpfs(msg.id, msg.sessionId, msg.totalSamples, msg.sampleRate);
+      break;
     case 'cancel':
       activeControllers.get(msg.id)?.abort();
       break;
     case 'dispose':
-      handleDispose();
+      disposed = true;
+      for (const controller of activeControllers.values()) {
+        controller.abort();
+      }
+      activeControllers.clear();
+      if (session) {
+        void session.release();
+        session = null;
+      }
+      initStateTemplate = null;
       break;
   }
 };

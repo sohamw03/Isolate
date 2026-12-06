@@ -153,7 +153,8 @@ export async function remuxVideoFromOpfs(
   pcmFilename: string,
   totalSamples: number,
   sampleRate: number,
-  onProgress?: (fraction: number) => void
+  onProgress?: (fraction: number) => void,
+  strength = 1,
 ): Promise<RemuxResult> {
   if (!canRemuxVideo()) {
     throw new Error('WebCodecs AudioEncoder is not available in this browser.');
@@ -229,10 +230,20 @@ export async function remuxVideoFromOpfs(
     await output.start();
 
     const sliceFrames = sampleRate * 10;
+    const s = Math.max(0, Math.min(1, Number.isFinite(strength) ? strength : 1));
+    const needsMix = s < 0.999;
+    const bgGain = 1 - s;
     for (let offset = 0; offset < totalSamples; offset += sliceFrames) {
       const count = Math.min(sliceFrames, totalSamples - offset);
       const slice = await readOpfsPcmSlice(sessionId, pcmFilename, offset, count);
       if (slice.length === 0) break;
+      if (needsMix) {
+        const origSlice = await readOpfsPcmSlice(sessionId, 'input.f32', offset, slice.length);
+        const mixLen = Math.min(slice.length, origSlice.length);
+        for (let i = 0; i < mixLen; i++) {
+          slice[i] = s * slice[i] + bgGain * origSlice[i];
+        }
+      }
       const sliceBuffer = createMonoAudioBuffer(slice, sampleRate);
       await audioSource.add(sliceBuffer);
     }

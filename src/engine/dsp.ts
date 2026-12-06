@@ -159,6 +159,7 @@ function throwIfAborted(signal?: AbortSignal): void {
 }
 
 // VoiceIsolatorNetwork.enhance: full windows, linear crossfades, the last window ending at the clip's end.
+// Pipelines next-window CPU STFT while current window executes on GPU.
 export async function isolate(
   x: Float32Array,
   run: WindowRunner,
@@ -178,11 +179,23 @@ export async function isolate(
   const out = new Float64Array(n);
   const weight = new Float64Array(n);
   const ramp = (i: number): number => i / (OVERLAP - 1); // torch.linspace(0, 1, overlap)
+  let nextSpec: Float32Array | null = stft(x.subarray(starts[0], starts[0] + CHUNK));
+  const chunkT = frameCount(CHUNK);
   for (let index = 0; index < starts.length; index++) {
     throwIfAborted(signal);
     onWindow(index, starts.length);
     const start = starts[index];
     const end = start + CHUNK;
+    const curChunk = x.subarray(start, end);
+    const curSpec = nextSpec!;
+    nextSpec = null;
+    const gpuPromise = run(curSpec, chunkT);
+    if (index + 1 < starts.length) {
+      const ns = starts[index + 1];
+      nextSpec = stft(x.subarray(ns, ns + CHUNK));
+    }
+    const correction = await gpuPromise;
+    const delta = istft(correction, chunkT, CHUNK);
     const w = new Float64Array(CHUNK).fill(1);
     if (index > 0) {
       const fadeIn = starts[index - 1] + CHUNK - OVERLAP - start;
@@ -192,9 +205,8 @@ export async function isolate(
     if (end < n) {
       for (let i = 0; i < OVERLAP; i++) w[CHUNK - OVERLAP + i] = 1 - ramp(i);
     }
-    const y = await isolateWindow(x.subarray(start, end), run);
     for (let i = 0; i < CHUNK; i++) {
-      out[start + i] += y[i] * w[i];
+      out[start + i] += (curChunk[i] + delta[i]) * w[i];
       weight[start + i] += w[i];
     }
   }
@@ -226,11 +238,23 @@ export async function isolateCompact(
   const weight = new Float32Array(n);
   const w = new Float32Array(CHUNK);
   const ramp = (i: number): number => i / (OVERLAP - 1);
+  let nextSpec: Float32Array | null = stft(x.subarray(starts[0], starts[0] + CHUNK));
+  const chunkT = frameCount(CHUNK);
   for (let index = 0; index < starts.length; index++) {
     throwIfAborted(signal);
     onWindow(index, starts.length);
     const start = starts[index];
     const end = start + CHUNK;
+    const curChunk = x.subarray(start, end);
+    const curSpec = nextSpec!;
+    nextSpec = null;
+    const gpuPromise = run(curSpec, chunkT);
+    if (index + 1 < starts.length) {
+      const ns = starts[index + 1];
+      nextSpec = stft(x.subarray(ns, ns + CHUNK));
+    }
+    const correction = await gpuPromise;
+    const delta = istft(correction, chunkT, CHUNK);
     w.fill(1);
     if (index > 0) {
       const fadeIn = starts[index - 1] + CHUNK - OVERLAP - start;
@@ -240,9 +264,8 @@ export async function isolateCompact(
     if (end < n) {
       for (let i = 0; i < OVERLAP; i++) w[CHUNK - OVERLAP + i] = 1 - ramp(i);
     }
-    const y = await isolateWindow(x.subarray(start, end), run);
     for (let i = 0; i < CHUNK; i++) {
-      out[start + i] += y[i] * w[i];
+      out[start + i] += (curChunk[i] + delta[i]) * w[i];
       weight[start + i] += w[i];
     }
   }

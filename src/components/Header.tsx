@@ -34,7 +34,7 @@ function formatEnginePill(status: EngineStatus): {
     case 'downloading': {
       const pct = Math.round((status.progress ?? 0) * 100);
       return {
-        label: `Loading… ${pct}%`,
+        label: `Downloading… ${pct}%`,
         dotClass: 'engine-dot engine-dot--busy',
       };
     }
@@ -57,8 +57,9 @@ function formatEnginePill(status: EngineStatus): {
     case 'idle':
     default:
       return {
-        label: 'Starting up…',
-        dotClass: 'engine-dot',
+        label: 'Ready',
+        dotClass: 'engine-dot engine-dot--ready',
+        title: 'Model downloads when you add a file',
       };
   }
 }
@@ -159,7 +160,7 @@ export function Header({
                   {quality === 'fast' && <Check size={14} />}
                 </span>
                 <span className="quality-option-desc">
-                  Fast · works on any device
+                  Works on any device (~14 MB)
                 </span>
               </button>
 
@@ -177,8 +178,8 @@ export function Header({
                 </span>
                 <span className="quality-option-desc">
                   {studioSupported
-                    ? 'Best for loud music & crowds · uses desktop GPU (~130 MB)'
-                    : 'Desktop Chrome or Edge required'}
+                    ? 'Best for loud music & crowds · uses GPU (~130 MB)'
+                    : 'WebGPU browser required'}
                 </span>
               </button>
             </div>

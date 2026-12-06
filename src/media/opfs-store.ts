@@ -244,6 +244,85 @@ export async function writeOpfsWavFromPcm(
   return wavHandle.getFile();
 }
 
+export async function writeMixedOpfsWav(
+  sessionId: string,
+  totalSamples: number,
+  sampleRate: number,
+  strength: number,
+  wavFilename = 'voice_mixed.wav',
+): Promise<File> {
+  const s = Math.max(0, Math.min(1, Number.isFinite(strength) ? strength : 1));
+  if (s >= 0.999) {
+    return getOpfsFile(sessionId, 'voice.wav');
+  }
+
+  const dir = await getOpfsSessionDir(sessionId);
+  const voiceHandle = await dir.getFileHandle('voice.f32');
+  const inputHandle = await dir.getFileHandle('input.f32');
+  const voiceFile = await voiceHandle.getFile();
+  const inputFile = await inputHandle.getFile();
+  const sampleCount = Math.min(
+    totalSamples,
+    Math.floor(voiceFile.size / 4),
+    Math.floor(inputFile.size / 4),
+  );
+  const bgGain = 1 - s;
+
+  let peak = 0;
+  for (let offset = 0; offset < sampleCount; offset += CHUNK_SAMPLES) {
+    const count = Math.min(CHUNK_SAMPLES, sampleCount - offset);
+    const [vBuf, iBuf] = await Promise.all([
+      voiceFile.slice(offset * 4, (offset + count) * 4).arrayBuffer(),
+      inputFile.slice(offset * 4, (offset + count) * 4).arrayBuffer(),
+    ]);
+    const vFloats = new Float32Array(vBuf);
+    const iFloats = new Float32Array(iBuf);
+    for (let i = 0; i < count; i++) {
+      const mixed = s * vFloats[i] + bgGain * iFloats[i];
+      const abs = Math.abs(mixed);
+      if (Number.isFinite(mixed) && abs > peak) {
+        peak = abs;
+      }
+    }
+  }
+
+  const scale = peak > 1 ? 1 / peak : 1;
+  const wavHandle = await dir.getFileHandle(wavFilename, { create: true });
+  const writable = await wavHandle.createWritable();
+
+  try {
+    const header = buildWavHeader(sampleCount, sampleRate);
+    await writable.write(header as BufferSource);
+
+    for (let offset = 0; offset < sampleCount; offset += CHUNK_SAMPLES) {
+      const count = Math.min(CHUNK_SAMPLES, sampleCount - offset);
+      const [vBuf, iBuf] = await Promise.all([
+        voiceFile.slice(offset * 4, (offset + count) * 4).arrayBuffer(),
+        inputFile.slice(offset * 4, (offset + count) * 4).arrayBuffer(),
+      ]);
+      const vFloats = new Float32Array(vBuf);
+      const iFloats = new Float32Array(iBuf);
+      const int16 = new Int16Array(count);
+
+      for (let i = 0; i < count; i++) {
+        const raw = s * vFloats[i] + bgGain * iFloats[i];
+        const normalized = Number.isFinite(raw) ? raw * scale : 0;
+        const clamped = Math.max(-1, Math.min(1, normalized));
+        int16[i] = clamped < 0 ? Math.round(clamped * 0x8000) : Math.round(clamped * 0x7fff);
+      }
+
+      await writable.write(int16 as BufferSource);
+    }
+
+    await writable.close();
+  } catch (err) {
+    await writable.abort().catch(() => {});
+    throw err;
+  }
+
+  return wavHandle.getFile();
+}
+
 export interface PartSegmentSpec {
   partIndex: number;
   segStart: number;

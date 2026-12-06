@@ -15,12 +15,11 @@ This project incorporates or builds upon the following third-party works:
    License: Mozilla Public License, Version 2.0 (MPL-2.0)
    https://github.com/Vanilagy/mediabunny
 
-4. aask1357/fastenhancer (fastenhancer_m_spec.onnx)
-   Copyright (c) 2025 AHN Sung Hwan
-   License: MIT License
-   https://github.com/aask1357/fastenhancer
-
-5. onnxruntime-web
+4. onnxruntime-web
    Copyright (c) Microsoft Corporation
    License: MIT License
    https://github.com/microsoft/onnxruntime
+
+5. Ceva-IP/DPDFNet (dpdfnet8_48khz_hr.onnx)
+   License: Apache License, Version 2.0 (Apache-2.0)
+   https://github.com/ceva-ip/DPDFNet

@@ -44,6 +44,7 @@ export class StudioPlayer {
   };
 
   private activeStem: StemKind = 'original';
+  private mixStrength = 1;
   private playing = false;
   private offset = 0;
   private playStartTime = 0;
@@ -52,12 +53,24 @@ export class StudioPlayer {
   private video: HTMLVideoElement | null = null;
   private listeners = new Set<PlayerListener>();
 
+  private getTargetGain(kind: StemKind): number {
+    if (this.activeStem === 'original') {
+      return kind === 'original' ? 1 : 0;
+    }
+    if (this.activeStem === 'background') {
+      return kind === 'background' ? 1 : 0;
+    }
+    if (kind === 'voice') return this.mixStrength;
+    if (kind === 'original') return 1 - this.mixStrength;
+    return 0;
+  }
+
   private ensureContext(): AudioContext {
     if (!this.ctx) {
       this.ctx = new AudioContext();
       for (const kind of STEMS) {
         const gain = this.ctx.createGain();
-        gain.gain.value = kind === this.activeStem ? 1 : 0;
+        gain.gain.value = this.getTargetGain(kind);
         gain.connect(this.ctx.destination);
         this.gains[kind] = gain;
       }
@@ -174,7 +187,7 @@ export class StudioPlayer {
       for (const kind of STEMS) {
         const el = this.audioElements[kind];
         if (el) {
-          el.volume = kind === stem ? 1 : 0;
+          el.volume = this.getTargetGain(kind);
         }
       }
     } else if (this.ctx) {
@@ -185,10 +198,33 @@ export class StudioPlayer {
         const param = gainNode.gain;
         param.cancelScheduledValues(now);
         param.setValueAtTime(param.value, now);
-        param.linearRampToValueAtTime(kind === stem ? 1 : 0, now + CROSSFADE_SECONDS);
+        param.linearRampToValueAtTime(this.getTargetGain(kind), now + CROSSFADE_SECONDS);
       }
     }
     this.emit();
+  }
+
+  setMixStrength(strength: number): void {
+    const clamped = Math.max(0, Math.min(1, Number.isFinite(strength) ? strength : 1));
+    this.mixStrength = clamped;
+    if (this.streamingMode) {
+      for (const kind of STEMS) {
+        const el = this.audioElements[kind];
+        if (el) {
+          el.volume = this.getTargetGain(kind);
+        }
+      }
+    } else if (this.ctx) {
+      const now = this.ctx.currentTime;
+      for (const kind of STEMS) {
+        const gainNode = this.gains[kind];
+        if (!gainNode) continue;
+        const param = gainNode.gain;
+        param.cancelScheduledValues(now);
+        param.setValueAtTime(param.value, now);
+        param.linearRampToValueAtTime(this.getTargetGain(kind), now + CROSSFADE_SECONDS);
+      }
+    }
   }
 
   async play(): Promise<void> {
@@ -205,7 +241,7 @@ export class StudioPlayer {
       for (const kind of STEMS) {
         const el = this.audioElements[kind];
         if (!el) continue;
-        el.volume = kind === this.activeStem ? 1 : 0;
+        el.volume = this.getTargetGain(kind);
         el.currentTime = this.offset;
         playPromises.push(el.play().catch(() => {}));
       }
@@ -350,7 +386,7 @@ export class StudioPlayer {
   private createStreamingAudioElement(kind: StemKind, url: string): HTMLAudioElement {
     const el = new Audio(url);
     el.preload = 'auto';
-    el.volume = kind === this.activeStem ? 1 : 0;
+    el.volume = this.getTargetGain(kind);
 
     if (kind === 'original') {
       const onEnded = () => {
@@ -410,7 +446,7 @@ export class StudioPlayer {
       const gainNode = this.gains[kind];
       if (!gainNode) continue;
       gainNode.gain.cancelScheduledValues(now);
-      gainNode.gain.setValueAtTime(kind === this.activeStem ? 1 : 0, now);
+      gainNode.gain.setValueAtTime(this.getTargetGain(kind), now);
     }
   }
 

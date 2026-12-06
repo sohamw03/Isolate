@@ -40,6 +40,7 @@ export interface EngineOptions {
   f16?: boolean;
   budget?: number;
   mm?: 1 | 2;
+  mobile?: boolean;
 }
 
 export interface EngineInfo {
@@ -183,11 +184,9 @@ fn main(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_id) lid: vec
   let eOff = P[gb + 9u]; let eStride = P[gb + 10u];
   let m0 = wg.y * 128u; let n0 = wg.x * 64u;
   if (n0 >= N || m0 >= R) { return; }
-  var acc0: array<vec4<f32>, 4>; // rows ty*4+i, cols tx*4..+3
-  var acc1: array<vec4<f32>, 4>; // rows 64+ty*4+i
-  // A loader: thread owns row quad aq (rows 4aq..4aq+3) and k pair 2kp, 2kp+1, so it writes whole vec4s
+  var acc0: array<vec4<f32>, 4>;
+  var acc1: array<vec4<f32>, 4>;
   let kp = li % 8u; let aq = li / 8u;
-  // W loader: k row wk (0..15), cols wn..wn+3
   let wk = li / 16u; let wn = (li % 16u) * 4u;
   for (var k0 = 0u; k0 < K; k0 += 16u) {
     var av0 = vec4<f32>(0.0); var av1 = vec4<f32>(0.0);
@@ -204,7 +203,11 @@ fn main(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_id) lid: vec
     var wv = vec4<f32>(0.0);
     if (gk2 < K) {
       let base = wOff + gk2 * wStride + n0 + wn;
-      for (var j = 0u; j < 4u; j++) { if (n0 + wn + j < N) { wv[j] = f32(Wt[base + j]); } }
+      if (n0 + wn + 3u < N) {
+        wv = vec4<f32>(f32(Wt[base]), f32(Wt[base + 1u]), f32(Wt[base + 2u]), f32(Wt[base + 3u]));
+      } else {
+        for (var j = 0u; j < 4u; j++) { if (n0 + wn + j < N) { wv[j] = f32(Wt[base + j]); } }
+      }
     }
     workgroupBarrier();
     As[(2u * kp) * 32u + aq] = av0;
@@ -215,7 +218,10 @@ fn main(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_id) lid: vec
       let a0 = As[kk * 32u + lid.y];
       let a1 = As[kk * 32u + 16u + lid.y];
       let b = Bs[kk * 16u + lid.x];
-      for (var i = 0u; i < 4u; i++) { acc0[i] = fma(vec4<f32>(a0[i]), b, acc0[i]); acc1[i] = fma(vec4<f32>(a1[i]), b, acc1[i]); }
+      for (var i = 0u; i < 4u; i++) {
+        acc0[i] = fma(vec4<f32>(a0[i]), b, acc0[i]);
+        acc1[i] = fma(vec4<f32>(a1[i]), b, acc1[i]);
+      }
     }
   }
   for (var h = 0u; h < 2u; h++) {
@@ -314,21 +320,25 @@ fn main(@builtin(workgroup_id) wg: vec3u, @builtin(num_workgroups) nw: vec3u, @b
 }`;
 
 // Flash-style attention, one workgroup per (64 queries, head, sequence); rows are seq * S + pos.
-// P: [S, rope, excl, _]
+// Vectorized vec4f inner loop over HD4 = HD / 4. P: [S, rope, excl, _]
 const ATTENTION = (W: number, H: number, KT: number) => {
   const HD = W / H;
+  const HD4 = HD / 4;
   const HALF = HD / 2;
+  const HALF4 = HALF / 4;
   return /* wgsl */ `
 const W = ${W}u;
 const HD = ${HD}u;
+const HD4 = ${HD4}u;
 const HALF = ${HALF}u;
+const HALF4 = ${HALF4}u;
 const KT = ${KT}u;
 @group(0) @binding(0) var<storage, read> QKV: array<f32>;
 @group(0) @binding(1) var<storage, read_write> O: array<f32>;
 @group(0) @binding(2) var<storage, read> RT: array<f32>;
 @group(0) @binding(3) var<storage, read> P: array<u32>;
-var<workgroup> Ks: array<f32, ${KT * HD}>;
-var<workgroup> Vs: array<f32, ${KT * HD}>;
+var<workgroup> Ks: array<vec4<f32>, ${KT * HD4}>;
+var<workgroup> Vs: array<vec4<f32>, ${KT * HD4}>;
 @compute @workgroup_size(64)
 fn main(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_index) li: u32) {
   let S = P[0]; let rope = P[1] != 0u; let excl = P[2] != 0u;
@@ -337,32 +347,59 @@ fn main(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_index) li: u
   let valid = qi < S;
   let qpos = min(qi, S - 1u);
   let qb = (rowBase + qpos) * 3u * W + head * HD;
-  var q: array<f32, ${HD}>;
-  for (var d = 0u; d < HD; d++) { q[d] = QKV[qb + d]; }
+  var q: array<vec4<f32>, ${HD4}>;
+  for (var d4 = 0u; d4 < HD4; d4++) {
+    let b = qb + d4 * 4u;
+    q[d4] = vec4<f32>(QKV[b], QKV[b + 1u], QKV[b + 2u], QKV[b + 3u]);
+  }
   if (rope) {
-    for (var i = 0u; i < HALF; i++) {
-      let c = RT[(qpos * HALF + i) * 2u]; let s = RT[(qpos * HALF + i) * 2u + 1u];
-      let x1 = q[i]; let x2 = q[i + HALF];
-      q[i] = x1 * c - x2 * s; q[i + HALF] = x1 * s + x2 * c;
+    for (var i4 = 0u; i4 < HALF4; i4++) {
+      var x1 = q[i4];
+      var x2 = q[i4 + HALF4];
+      var c = vec4<f32>(0.0);
+      var s = vec4<f32>(0.0);
+      for (var k = 0u; k < 4u; k++) {
+        let rtIdx = (qpos * HALF + i4 * 4u + k) * 2u;
+        c[k] = RT[rtIdx];
+        s[k] = RT[rtIdx + 1u];
+      }
+      q[i4] = x1 * c - x2 * s;
+      q[i4 + HALF4] = x1 * s + x2 * c;
     }
   }
   let scale = inverseSqrt(f32(HD));
-  for (var d = 0u; d < HD; d++) { q[d] *= scale; }
+  for (var d4 = 0u; d4 < HD4; d4++) { q[d4] *= scale; }
   var m = -1e30; var l = 0.0;
-  var acc: array<f32, ${HD}>;
+  var acc: array<vec4<f32>, ${HD4}>;
   for (var k0 = 0u; k0 < S; k0 += KT) {
-    for (var e = li; e < KT * HD; e += 64u) {
-      let j = e / HD; let d = e % HD; let kp = k0 + j;
-      var kv = 0.0; var vv = 0.0;
+    for (var e = li; e < KT * HD4; e += 64u) {
+      let j = e / HD4; let d4 = e % HD4; let kp = k0 + j;
+      var kv = vec4<f32>(0.0); var vv = vec4<f32>(0.0);
       if (kp < S) {
         let kb = (rowBase + kp) * 3u * W + W + head * HD;
-        kv = QKV[kb + d];
+        let kb4 = kb + d4 * 4u;
+        kv = vec4<f32>(QKV[kb4], QKV[kb4 + 1u], QKV[kb4 + 2u], QKV[kb4 + 3u]);
         if (rope) {
-          let i = d % HALF;
-          let c = RT[(kp * HALF + i) * 2u]; let s = RT[(kp * HALF + i) * 2u + 1u];
-          if (d < HALF) { kv = kv * c - QKV[kb + d + HALF] * s; } else { kv = QKV[kb + d - HALF] * s + kv * c; }
+          let iBase = (d4 % HALF4) * 4u;
+          var c = vec4<f32>(0.0);
+          var s = vec4<f32>(0.0);
+          for (var k = 0u; k < 4u; k++) {
+            let rtIdx = (kp * HALF + iBase + k) * 2u;
+            c[k] = RT[rtIdx];
+            s[k] = RT[rtIdx + 1u];
+          }
+          if (d4 < HALF4) {
+            let p4 = kb4 + HALF;
+            let hi = vec4<f32>(QKV[p4], QKV[p4 + 1u], QKV[p4 + 2u], QKV[p4 + 3u]);
+            kv = kv * c - hi * s;
+          } else {
+            let p4 = kb4 - HALF;
+            let lo = vec4<f32>(QKV[p4], QKV[p4 + 1u], QKV[p4 + 2u], QKV[p4 + 3u]);
+            kv = lo * s + kv * c;
+          }
         }
-        vv = QKV[kb + W + d];
+        let vb4 = kb4 + W;
+        vv = vec4<f32>(QKV[vb4], QKV[vb4 + 1u], QKV[vb4 + 2u], QKV[vb4 + 3u]);
       }
       Ks[e] = kv; Vs[e] = vv;
     }
@@ -372,33 +409,48 @@ fn main(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_index) li: u
     var tmax = -1e30;
     for (var j = 0u; j < KT; j++) {
       var s = 0.0;
-      for (var d = 0u; d < HD; d++) { s = fma(q[d], Ks[j * HD + d], s); }
+      let jBase = j * HD4;
+      for (var d4 = 0u; d4 < HD4; d4++) { s += dot(q[d4], Ks[jBase + d4]); }
       s = select(-1e30, s, j < nk);
       sc[j] = s; tmax = max(tmax, s);
     }
     let mn = max(m, tmax);
     let corr = exp(m - mn);
     l *= corr;
-    for (var d = 0u; d < HD; d++) { acc[d] *= corr; }
+    for (var d4 = 0u; d4 < HD4; d4++) { acc[d4] *= corr; }
     for (var j = 0u; j < KT; j++) {
       let p = select(0.0, exp(sc[j] - mn), j < nk);
       l += p;
-      for (var d = 0u; d < HD; d++) { acc[d] = fma(p, Vs[j * HD + d], acc[d]); }
+      let jBase = j * HD4;
+      for (var d4 = 0u; d4 < HD4; d4++) { acc[d4] = fma(vec4<f32>(p), Vs[jBase + d4], acc[d4]); }
     }
     m = mn;
     workgroupBarrier();
   }
   if (!valid) { return; }
   let il = 1.0 / l;
-  for (var d = 0u; d < HD; d++) { acc[d] *= il; }
+  for (var d4 = 0u; d4 < HD4; d4++) { acc[d4] *= il; }
   if (excl) {
     var ov = 0.0; var vv = 0.0;
-    for (var d = 0u; d < HD; d++) { let v = QKV[qb + 2u * W + d]; ov += acc[d] * v; vv += v * v; }
+    for (var d4 = 0u; d4 < HD4; d4++) {
+      let b = qb + 2u * W + d4 * 4u;
+      let v = vec4<f32>(QKV[b], QKV[b + 1u], QKV[b + 2u], QKV[b + 3u]);
+      ov += dot(acc[d4], v);
+      vv += dot(v, v);
+    }
     let coef = ov / max(vv, 1e-6);
-    for (var d = 0u; d < HD; d++) { acc[d] -= coef * QKV[qb + 2u * W + d]; }
+    for (var d4 = 0u; d4 < HD4; d4++) {
+      let b = qb + 2u * W + d4 * 4u;
+      let v = vec4<f32>(QKV[b], QKV[b + 1u], QKV[b + 2u], QKV[b + 3u]);
+      acc[d4] -= coef * v;
+    }
   }
   let ob = (rowBase + qi) * W + head * HD;
-  for (var d = 0u; d < HD; d++) { O[ob + d] = acc[d]; }
+  for (var d4 = 0u; d4 < HD4; d4++) {
+    let b = ob + d4 * 4u;
+    let v = acc[d4];
+    O[b] = v.x; O[b + 1u] = v.y; O[b + 2u] = v.z; O[b + 3u] = v.w;
+  }
 }`;
 };
 
@@ -429,13 +481,91 @@ fn main(@builtin(workgroup_id) wg: vec3u, @builtin(num_workgroups) nw: vec3u, @b
 }`;
 
 // Selective scan, one thread per (sequence, channel), sequential over the sequence; delta, D skip and the
-// SiLU(z) gate fused. Writes y over u. P: [S, dir, _, _]
-const SCAN = (I: number, NS: number, DTR: number) => /* wgsl */ `
+// SiLU(z) gate fused. Cooperative shared-memory DBC load + vec4 packing when DTR%4==0 && NS%4==0. Writes y over u. P: [S, dir, _, _]
+const SCAN = (I: number, NS: number, DTR: number) => {
+  const DB = DTR + 2 * NS;
+  if (DTR % 4 === 0 && NS % 4 === 0 && DB <= 64) {
+    const DTR4 = DTR / 4;
+    const NS4 = NS / 4;
+    return /* wgsl */ `
+${COMMON}
+const I = ${I}u;
+const NS = ${NS}u;
+const NS4 = ${NS4}u;
+const DTR = ${DTR}u;
+const DTR4 = ${DTR4}u;
+const DB = ${DB}u;
+@group(0) @binding(0) var<storage, read_write> U: array<f32>;
+@group(0) @binding(1) var<storage, read> XZ: array<f32>;
+@group(0) @binding(2) var<storage, read> DBC: array<f32>;
+@group(0) @binding(3) var<storage, read> DTW: array<f32>;
+@group(0) @binding(4) var<storage, read> DTB: array<f32>;
+@group(0) @binding(5) var<storage, read> Am: array<f32>;
+@group(0) @binding(6) var<storage, read> Dv: array<f32>;
+@group(0) @binding(7) var<storage, read> P: array<u32>;
+var<workgroup> sDBC: array<f32, ${DB}>;
+@compute @workgroup_size(64)
+fn main(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_index) li: u32) {
+  let c = wg.x * 64u + li;
+  let isAct = c < I;
+  let S = P[0]; let back = P[1] != 0u;
+  let rowBase = wg.y * S;
+  var dtw: array<vec4<f32>, DTR4>;
+  var a: array<vec4<f32>, NS4>;
+  var h: array<vec4<f32>, NS4>;
+  var dtb = 0.0;
+  var dskip = 0.0;
+  if (isAct) {
+    for (var i4 = 0u; i4 < DTR4; i4++) {
+      let b = c * DTR + i4 * 4u;
+      dtw[i4] = vec4<f32>(DTW[b], DTW[b + 1u], DTW[b + 2u], DTW[b + 3u]);
+    }
+    for (var n4 = 0u; n4 < NS4; n4++) {
+      let b = c * NS + n4 * 4u;
+      a[n4] = vec4<f32>(Am[b], Am[b + 1u], Am[b + 2u], Am[b + 3u]);
+      h[n4] = vec4<f32>(0.0);
+    }
+    dtb = DTB[c];
+    dskip = Dv[c];
+  }
+  for (var step = 0u; step < S; step++) {
+    var pos = step;
+    if (back) { pos = S - 1u - step; }
+    let r = rowBase + pos;
+    let db = r * DB;
+    if (li < DB) { sDBC[li] = DBC[db + li]; }
+    workgroupBarrier();
+    if (isAct) {
+      var dl = 0.0;
+      for (var i4 = 0u; i4 < DTR4; i4++) {
+        let b = i4 * 4u;
+        dl += dot(vec4<f32>(sDBC[b], sDBC[b + 1u], sDBC[b + 2u], sDBC[b + 3u]), dtw[i4]);
+      }
+      let delta = softplus(dl + dtb);
+      let u = U[r * I + c];
+      let du = delta * u;
+      var y = 0.0;
+      for (var n4 = 0u; n4 < NS4; n4++) {
+        let bOff = DTR + n4 * 4u;
+        let cOff = DTR + NS + n4 * 4u;
+        let bVec = vec4<f32>(sDBC[bOff], sDBC[bOff + 1u], sDBC[bOff + 2u], sDBC[bOff + 3u]);
+        let cVec = vec4<f32>(sDBC[cOff], sDBC[cOff + 1u], sDBC[cOff + 2u], sDBC[cOff + 3u]);
+        h[n4] = exp(delta * a[n4]) * h[n4] + du * bVec;
+        y += dot(h[n4], cVec);
+      }
+      y += u * dskip;
+      U[r * I + c] = y * silu(XZ[r * 2u * I + I + c]);
+    }
+    workgroupBarrier();
+  }
+}`;
+  }
+  return /* wgsl */ `
 ${COMMON}
 const I = ${I}u;
 const NS = ${NS}u;
 const DTR = ${DTR}u;
-const DB = ${DTR + 2 * NS}u;
+const DB = ${DB}u;
 @group(0) @binding(0) var<storage, read_write> U: array<f32>;
 @group(0) @binding(1) var<storage, read> XZ: array<f32>;
 @group(0) @binding(2) var<storage, read> DBC: array<f32>;
@@ -474,6 +604,7 @@ fn main(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_index) li: u
     U[r * I + c] = y * silu(XZ[r * 2u * I + I + c]);
   }
 }`;
+};
 
 // [A][B][W4] -> [B][A][W4] in vec4s. P: [A, B, W4]
 const TRANSPOSE = /* wgsl */ `
@@ -662,21 +793,23 @@ export async function createEngine(
   const gpuBytes = allBuffers.reduce((s, b) => s + b.size, 0);
 
   // ---------------------------------------------------------------- pipelines
-  const mk = (code: string): GPUComputePipeline =>
-    device.createComputePipeline({
+  const useMm1 = opts.mm === 1 || (opts.mm == null && Boolean(opts.mobile));
+  const mk = (code: string): Promise<GPUComputePipeline> =>
+    device.createComputePipelineAsync({
       layout: 'auto',
       compute: { module: device.createShaderModule({ code }), entryPoint: 'main' },
     });
-  const pipes = {
-    mm: mk((opts.mm === 1 ? MATMUL : MATMUL2)(f16 ? 'f16' : 'f32')),
-    ln: mk(LAYERNORM(W)),
-    encln: mk(ENC_LN),
-    attn: mk(ATTENTION(W, H, KT)),
-    conv: mk(CONV(I, KC)),
-    scan: mk(SCAN(I, NS, DTR)),
-    tr: mk(TRANSPOSE),
-    corr: mk(CORRECTION),
-  };
+  const [mm, ln, encln, attn, conv, scan, tr, corr] = await Promise.all([
+    mk((useMm1 ? MATMUL : MATMUL2)(f16 ? 'f16' : 'f32')),
+    mk(LAYERNORM(W)),
+    mk(ENC_LN),
+    mk(ATTENTION(W, H, KT)),
+    mk(CONV(I, KC)),
+    mk(SCAN(I, NS, DTR)),
+    mk(TRANSPOSE),
+    mk(CORRECTION),
+  ]);
+  const pipes = { mm, ln, encln, attn, conv, scan, tr, corr };
 
   // ---------------------------------------------------------------- plans (one per frame count)
   const plans = new Map<number, ExecutionPlan>();
@@ -956,9 +1089,23 @@ export async function createEngine(
       plans.set(T, plan);
     }
     device.queue.writeBuffer(specBuf, 0, spec.buffer as ArrayBuffer, spec.byteOffset, T * F * 2 * 4);
-    // a few submissions rather than one huge command buffer
+    // Mobile GPUs: split by every block mark and yield briefly between submits
+    // so the OS compositor and GPU watchdog don't hang/TDR. Desktop: 2 submissions.
+    let cuts: number[];
+    if (opts.mobile) {
+      cuts = [];
+      for (const m of plan.marks) {
+        if (m > 0 && m < plan.ops.length && m > (cuts[cuts.length - 1] ?? 0)) {
+          cuts.push(m);
+        }
+      }
+      cuts.push(plan.ops.length);
+    } else {
+      const mid = plan.marks.length > 3 ? plan.marks[3] : 0;
+      cuts = mid > 0 && mid < plan.ops.length ? [mid, plan.ops.length] : [plan.ops.length];
+    }
+
     let start = 0;
-    const cuts = [...plan.marks.filter((_, i) => i % 2 === 1), plan.ops.length];
     for (const end of cuts) {
       if (end <= start) continue;
       const enc = device.createCommandEncoder();
@@ -970,8 +1117,13 @@ export async function createEngine(
         pass.dispatchWorkgroups(o.wg[0], o.wg[1], o.wg[2]);
       }
       pass.end();
-      if (end === plan.ops.length) enc.copyBufferToBuffer(corrBuf, 0, readBuf, 0, T * F * 2 * 4);
+      const isLast = end === plan.ops.length;
+      if (isLast) enc.copyBufferToBuffer(corrBuf, 0, readBuf, 0, T * F * 2 * 4);
       device.queue.submit([enc.finish()]);
+      if (opts.mobile && !isLast) {
+        await device.queue.onSubmittedWorkDone();
+        await new Promise<void>((r) => setTimeout(r, 4));
+      }
       start = end;
     }
     await readBuf.mapAsync(GPUMapMode.READ, 0, T * F * 2 * 4);
