@@ -2,7 +2,7 @@
 
 Private, 100% client-side AI voice isolation for audio and video files — your media never leaves your device.
 
-**Live:** https://isolate-zeta.vercel.app
+**Live:** https://isolate-voice.vercel.app
 
 ## Features
 
